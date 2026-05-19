@@ -17,6 +17,11 @@ import { fillVelocity, etaAvailability } from "./intelligence/eta-availability";
 import { dynamicPrice } from "./intelligence/pricing";
 import { lotReliability } from "./intelligence/reliability";
 import { computeFraud } from "./intelligence/fraud";
+import {
+  rankAdvancedLots,
+  type AdvancedCandidate,
+  type AdvancedPriority,
+} from "./intelligence/advanced-recommender";
 
 const PRICE_PER_HOUR = { car: 15000, motorbike: 5000 } as const;
 
@@ -54,6 +59,7 @@ async function loadCandidates(): Promise<
   Array<{
     id: string;
     name: string;
+    description: string;
     lat: number | null;
     lng: number | null;
     total: number;
@@ -72,6 +78,7 @@ async function loadCandidates(): Promise<
     out.push({
       id: getDeviceId(d),
       name: d.name,
+      description: d.description ?? "",
       lat: coord?.lat ?? null,
       lng: coord?.lng ?? null,
       total: stats.total,
@@ -85,6 +92,7 @@ async function loadCandidates(): Promise<
     out.push({
       id: m.id,
       name: m.name,
+      description: m.description,
       lat: m.lat,
       lng: m.lng,
       total: m.total,
@@ -155,6 +163,178 @@ export const getRecommendations = createServerFn({ method: "POST" })
         };
       }),
       weights: data.weights ?? DEFAULT_WEIGHTS,
+    };
+  });
+
+// ---------------- getAdvancedRecommendations ----------------
+const AdvancedRecInput = z.object({
+  userLat: z.number(),
+  userLng: z.number(),
+  destinationText: z.string().trim().min(2),
+  pickupAt: z.string(),
+  vehicleType: z.enum(["car", "motorbike"]).default("car"),
+  priority: z
+    .enum(["balanced", "near_destination", "availability", "price"])
+    .default("balanced"),
+  topN: z.number().int().min(1).max(20).default(10),
+});
+
+const FALLBACK_DESTINATIONS: Array<{
+  key: string;
+  lat: number;
+  lng: number;
+  label: string;
+}> = [
+  { key: "dai hoc cong nghe", lat: 21.0382, lng: 105.7829, label: "Đại học Công nghệ, ĐHQGHN" },
+  { key: "uet", lat: 21.0382, lng: 105.7829, label: "Đại học Công nghệ, ĐHQGHN" },
+  { key: "dai hoc bach khoa", lat: 21.0055, lng: 105.8431, label: "Đại học Bách Khoa Hà Nội" },
+  { key: "bach khoa", lat: 21.0055, lng: 105.8431, label: "Đại học Bách Khoa Hà Nội" },
+  { key: "hoan kiem", lat: 21.0285, lng: 105.8542, label: "Hồ Hoàn Kiếm" },
+  { key: "cau giay", lat: 21.0322, lng: 105.7826, label: "Cầu Giấy" },
+  { key: "my dinh", lat: 21.0206, lng: 105.7637, label: "Mỹ Đình" },
+  { key: "tay ho", lat: 21.0664, lng: 105.8262, label: "Tây Hồ" },
+];
+
+function stripVietnamese(input: string): string {
+  return input
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+async function geocodeDestination(destinationText: string): Promise<{
+  lat: number;
+  lng: number;
+  label: string;
+}> {
+  const normalized = stripVietnamese(destinationText);
+  const local = FALLBACK_DESTINATIONS.find(
+    (d) => normalized.includes(d.key) || d.key.includes(normalized),
+  );
+  if (local) return { lat: local.lat, lng: local.lng, label: local.label };
+
+  const url = new URL("https://nominatim.openstreetmap.org/search");
+  url.searchParams.set("q", `${destinationText}, Hà Nội, Việt Nam`);
+  url.searchParams.set("format", "jsonv2");
+  url.searchParams.set("limit", "1");
+  url.searchParams.set("countrycodes", "vn");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(url.toString(), {
+      headers: {
+        accept: "application/json",
+        "user-agent": "SmartPark/1.0 advanced-search",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Geocode failed: ${res.status}`);
+    const json = (await res.json()) as Array<{
+      lat?: string;
+      lon?: string;
+      display_name?: string;
+    }>;
+    const first = json[0];
+    const lat = first?.lat ? Number(first.lat) : NaN;
+    const lng = first?.lon ? Number(first.lon) : NaN;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      throw new Error("Không tìm thấy tọa độ điểm đến");
+    }
+    return {
+      lat,
+      lng,
+      label: first.display_name ?? destinationText,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function estimateBillableHours(input: {
+  pickupAt: string;
+  driveEtaMin: number;
+  walkBackEtaMin: number;
+}): number {
+  const pickupMs = new Date(input.pickupAt).getTime();
+  const arrivalAtLotMs = Date.now() + input.driveEtaMin * 60_000;
+  if (!Number.isFinite(pickupMs)) return 1;
+
+  // Vehicle is parked from arrival at lot until the user walks back from
+  // destination to the lot to retrieve it.
+  const returnToLotMs = pickupMs + input.walkBackEtaMin * 60_000;
+  const totalHours = (returnToLotMs - arrivalAtLotMs) / 3_600_000;
+  return Math.max(1, Math.ceil(totalHours));
+}
+
+export const getAdvancedRecommendations = createServerFn({ method: "POST" })
+  .inputValidator((i) => AdvancedRecInput.parse(i))
+  .handler(async ({ data }) => {
+    const destination = await geocodeDestination(data.destinationText);
+    const cands = await loadCandidates();
+    const withCoord = cands.filter(
+      (c) => c.lat !== null && c.lng !== null && c.total > 0,
+    );
+
+    const advancedCandidates: AdvancedCandidate[] = withCoord.map((c) => {
+      const driveDistanceKm = haversineKm(data.userLat, data.userLng, c.lat!, c.lng!);
+      const driveEtaMin = etaMinutes(driveDistanceKm);
+      const walkDistanceKm = haversineKm(c.lat!, c.lng!, destination.lat, destination.lng);
+      const walkEtaMin = etaMinutes(walkDistanceKm, 5);
+      const predictedOccRate = c.occRate;
+      const predictedAvailable = c.available;
+      const predictedAvailabilityRate = c.total > 0 ? predictedAvailable / c.total : 0;
+      const billableHours = estimateBillableHours({
+        pickupAt: data.pickupAt,
+        driveEtaMin,
+        walkBackEtaMin: walkEtaMin,
+      });
+      const billableMinutes = billableHours * 60;
+      const price = dynamicPrice(
+        PRICE_PER_HOUR[data.vehicleType],
+        c.occRate,
+        c.occRate,
+      );
+      const priceEstimate = billableHours * price.finalPrice;
+
+      return {
+        id: c.id,
+        name: c.name,
+        description: c.description,
+        lat: c.lat!,
+        lng: c.lng!,
+        total: c.total,
+        available: c.available,
+        isOnline: c.isOnline,
+        driveDistanceKm,
+        driveEtaMin,
+        walkDistanceKm,
+        walkEtaMin,
+        arrivalAtLot: new Date(Date.now() + driveEtaMin * 60_000).toISOString(),
+        pickupAt: data.pickupAt,
+        billableMinutes,
+        billableHours,
+        basePricePerHour: PRICE_PER_HOUR[data.vehicleType],
+        finalPricePerHour: price.finalPrice,
+        priceMultiplier: price.multiplier,
+        priceEstimate,
+        predictedOccupancyRate: predictedOccRate,
+        predictedAvailabilityRate,
+        predictedAvailable,
+      };
+    });
+
+    const ranked = rankAdvancedLots(
+      advancedCandidates,
+      data.priority as AdvancedPriority,
+    ).slice(0, data.topN);
+
+    return {
+      destination,
+      recommendations: ranked,
     };
   });
 

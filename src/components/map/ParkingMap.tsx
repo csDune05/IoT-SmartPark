@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -18,6 +18,7 @@ import { useGeolocation, haversineKm, type GeoPos } from "@/hooks/useGeolocation
 import { Crosshair, Navigation } from "lucide-react";
 import { MapLegend } from "./MapLegend";
 import type { ActiveRoute, RouteTarget } from "@/hooks/useRouting";
+import { fetchRoute } from "@/lib/routing";
 
 interface MapLot {
   id: string;
@@ -81,6 +82,13 @@ function destIcon(): L.DivIcon {
   });
 }
 
+const walkingDestIconSingleton = L.divIcon({
+  className: "",
+  iconSize: [30, 30],
+  iconAnchor: [15, 30],
+  html: `<div style="width:30px;height:30px;border-radius:9999px;background:#f59e0b;border:3px solid white;box-shadow:0 0 16px rgba(245,158,11,0.55);display:grid;place-items:center;color:white;font-weight:800;font-size:12px;">Đ</div>`,
+});
+
 function FlyTo({ pos }: { pos: GeoPos | null }) {
   const map = useMap();
   useEffect(() => {
@@ -115,6 +123,7 @@ interface Props {
   showMock?: boolean;
   selectedId?: string | null;
   onSelect?: (id: string) => void;
+  walkingDestination?: { lat: number; lng: number; label: string } | null;
   /** Lộ trình đang active (lift lên page level). */
   route?: ActiveRoute | null;
   /** Đang loading lộ trình mới. */
@@ -204,6 +213,7 @@ export function ParkingMap({
   showMock = true,
   selectedId,
   onSelect,
+  walkingDestination,
   route,
   routing,
   onRequestRoute,
@@ -244,6 +254,49 @@ export function ParkingMap({
     const found = lots.find((l) => l.id === selectedId);
     return found ? [found.lat, found.lng] : null;
   }, [selectedId, lots]);
+
+  const walkingLot = useMemo(() => {
+    const id = route?.id ?? selectedId;
+    if (!id) return null;
+    return lots.find((l) => l.id === id) ?? null;
+  }, [route?.id, selectedId, lots]);
+
+  const walkingLine = useMemo<Array<[number, number]> | null>(() => {
+    if (!walkingDestination || !walkingLot) return null;
+    return [
+      [walkingLot.lat, walkingLot.lng],
+      [walkingDestination.lat, walkingDestination.lng],
+    ];
+  }, [walkingDestination, walkingLot]);
+  const [walkingRoute, setWalkingRoute] = useState<Array<[number, number]> | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!walkingDestination || !walkingLot) {
+      setWalkingRoute(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setWalkingRoute(null);
+    fetchRoute(
+      { lat: walkingLot.lat, lng: walkingLot.lng },
+      { lat: walkingDestination.lat, lng: walkingDestination.lng },
+      "foot",
+      controller.signal,
+    )
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setWalkingRoute(result?.coords ?? walkingLine);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setWalkingRoute(walkingLine);
+      });
+
+    return () => controller.abort();
+  }, [walkingDestination, walkingLot, walkingLine]);
 
   const handleRouteClick = useCallback(
     (lot: MapLot) => {
@@ -333,6 +386,42 @@ export function ParkingMap({
             />
             <Marker position={[route.lat, route.lng]} icon={destIcon()} />
             <FitRoute coords={route.coords} />
+          </>
+        )}
+
+        {walkingDestination && walkingRoute && (
+          <>
+            <Polyline
+              positions={walkingRoute}
+              pathOptions={{
+                color: "#ffffff",
+                weight: 7,
+                opacity: 0.9,
+                dashArray: "8,10",
+              }}
+            />
+            <Polyline
+              positions={walkingRoute}
+              pathOptions={{
+                color: "#f59e0b",
+                weight: 4,
+                opacity: 0.95,
+                dashArray: "8,10",
+              }}
+            />
+            <Marker
+              position={[walkingDestination.lat, walkingDestination.lng]}
+              icon={walkingDestIconSingleton}
+            >
+              <Popup>
+                <div className="text-sm">
+                  <div className="font-semibold">Điểm đến</div>
+                  <div className="text-xs opacity-80">
+                    {walkingDestination.label}
+                  </div>
+                </div>
+              </Popup>
+            </Marker>
           </>
         )}
 
